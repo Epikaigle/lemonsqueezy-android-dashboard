@@ -183,6 +183,55 @@ class AnalyticsTest {
         assertEquals("86,40\u00A0€\u00A0–\u00A093,60\u00A0€", singleConversionRange)
     }
 
+    @Test fun payoutCycleCutoffSplits14thAnd15thCorrectly() {
+        assertEquals(LocalDate.of(2026, 11, 28), Analytics.cyclePayoutDate(LocalDate.of(2026, 11, 14)))
+        assertEquals(LocalDate.of(2026, 12, 14), Analytics.cyclePayoutDate(LocalDate.of(2026, 11, 15)))
+        assertEquals(LocalDate.of(2027, 1, 14), Analytics.cyclePayoutDate(LocalDate.of(2026, 12, 15)))
+    }
+
+    @Test fun netBeforePayoutAccountsForCountrySubscriptionAndPayPal() {
+        // US card subscription: 5% + 0.5% = 5.5% + $0.50 -> 562 * 0.055 = 31 + 50 = 81 -> 562 - 0 - 81 = 481
+        val usCardSub = sale("us-sub", 562, at = "2026-11-04T21:32:40Z").copy(
+            taxUsdCents = 0L, subscriptionId = "sub1", country = "US", paymentMethod = "card"
+        )
+        assertEquals(481L, Analytics.netBeforePayoutUsdCents(usCardSub))
+
+        // US PayPal subscription: 5% + 1.5% + 0.5% = 7.0% + $0.50 -> 551 * 0.07 = 39 + 50 = 89 -> 551 - 0 - 89 = 462
+        val usPaypalSub = sale("us-pp", 551, at = "2026-11-14T18:22:40Z").copy(
+            taxUsdCents = 0L, subscriptionId = "sub2", country = "US", paymentMethod = "paypal"
+        )
+        assertEquals(462L, Analytics.netBeforePayoutUsdCents(usPaypalSub))
+
+        // Non-US PayPal subscription: 5% + 1.5% + 1.5% + 0.5% = 8.5% + $0.50 -> 583 * 0.085 = 50 + 50 = 100 -> 583 - 113 - 100 = 370
+        val grPaypalSub = sale("gr-pp", 583, at = "2026-08-24T21:17:45Z").copy(
+            taxUsdCents = 113L, subscriptionId = "sub3", country = "GR", paymentMethod = "paypal"
+        )
+        assertEquals(370L, Analytics.netBeforePayoutUsdCents(grPaypalSub))
+    }
+
+    @Test fun pastPayoutUsesHistoricalFxWithSpreadOrUserOverride() {
+        val saleNov = sale("nov", 7000, at = "2026-11-10T10:00:00Z").copy(
+            taxUsdCents = 0L, country = "US", paymentMethod = "card"
+        )
+        val estNoOverride = Analytics.payoutEstimates(listOf(saleNov), LocalDate.of(2026, 11, 30))
+        val payout = estNoOverride.pastPayouts.single()
+        assertEquals(LocalDate.of(2026, 11, 28), payout.date)
+        assertNull(payout.verifiedEurCents)
+        // Batch 1% payout fee applied once: 7000 - (50 + 350) = 6600 -> * 0.99 = 6534
+        assertEquals(6534L, payout.amountUsdCents)
+
+        val historical = mapOf("2026-11-28" to 0.91266)
+        val expectedEur = Analytics.money(6534L, "EUR", Analytics.payoutEurPerUsd(0.91266))
+        assertEquals(expectedEur, Analytics.pastPayoutAmountText(payout, "EUR", 0.95, historical))
+
+        val estWithOverride = Analytics.payoutEstimates(
+            listOf(saleNov),
+            LocalDate.of(2026, 11, 30),
+            verifiedPayoutsEurCents = mapOf("2026-11-28" to 4774L)
+        )
+        assertEquals("47,74\u00A0€", Analytics.pastPayoutAmountText(estWithOverride.pastPayouts.single(), "EUR", 0.95, historical))
+    }
+
     @Test fun mrrCalculationNormalizesBillingIntervals() {
         val monthly = Subscription("1", "1", "Monthly", "", "active", "", "", false,
             catalogPriceCents = 2900L, billingInterval = "month", billingIntervalCount = 1)

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -19,9 +20,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -36,7 +40,13 @@ fun PayoutScreen(
 ) {
     val uri = LocalUriHandler.current
     val today = remember { LocalDate.now() }
-    val payoutEst = remember(sales, today) { Analytics.payoutEstimates(sales, today) }
+    val payoutEst = remember(sales, today, s.verifiedPayoutsEurCents) {
+        Analytics.payoutEstimates(sales, today, s.verifiedPayoutsEurCents)
+    }
+    val payoutRate = remember(s.currency, snapshot.eurPerUsd) {
+        if (s.currency.equals("EUR", ignoreCase = true)) Analytics.payoutEurPerUsd(snapshot.eurPerUsd) else null
+    }
+    var editingPayout by remember { mutableStateOf<Analytics.PastPayout?>(null) }
 
     Column(
         modifier = Modifier
@@ -118,7 +128,7 @@ fun PayoutScreen(
                     Spacer(Modifier.height(8.dp))
 
                     Text(
-                        text = Analytics.moneyRange(payoutEst.pocketNextPayoutUsdCents, s.currency, snapshot.eurPerUsd),
+                        text = Analytics.moneyRange(payoutEst.pocketNextPayoutUsdCents, s.currency, payoutRate),
                         fontSize = 26.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = TextPrimary,
@@ -130,7 +140,7 @@ fun PayoutScreen(
                     Spacer(Modifier.height(4.dp))
 
                     Text(
-                        text = "Net en poche après TVA, frais MoR et virement (1\u00A0%)",
+                        text = "Net en poche après TVA, frais MoR, virement (1\u00A0%) et change",
                         fontSize = 11.sp,
                         color = TextMuted,
                         maxLines = 1,
@@ -178,15 +188,15 @@ fun PayoutScreen(
         // Funds Breakdown: Dernier virement reçu vs En réserve
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             val lastPayout = payoutEst.pastPayouts.lastOrNull()
-            val paidValue = when {
-                lastPayout == null -> Analytics.money(0L, s.currency, snapshot.eurPerUsd)
-                s.currency.equals("EUR", ignoreCase = true) && lastPayout.verifiedEurCents != null ->
-                    Analytics.localMoney(lastPayout.verifiedEurCents, "EUR")
-                else -> Analytics.money(lastPayout.amountUsdCents, s.currency, snapshot.eurPerUsd)
+            val paidValue = if (lastPayout == null) {
+                Analytics.money(0L, s.currency, payoutRate)
+            } else {
+                Analytics.pastPayoutAmountText(lastPayout, s.currency, snapshot.eurPerUsd, snapshot.historicalFx)
             }
             val paidSubtitle = when {
                 lastPayout == null -> "Aucun virement émis"
-                lastPayout.verifiedEurCents != null -> "Reçu le 29 oct."
+                lastPayout.verifiedEurCents != null && s.currency.equals("EUR", ignoreCase = true) ->
+                    "Confirmé • ${friendlyDate(lastPayout.date.toString())}"
                 else -> "Cycle du ${friendlyDate(lastPayout.date.toString())}"
             }
             StatCard(
@@ -204,7 +214,7 @@ fun PayoutScreen(
             }
             StatCard(
                 title = "En réserve (13j)",
-                value = Analytics.money(payoutEst.pocketHoldingUsdCents, s.currency, snapshot.eurPerUsd),
+                value = Analytics.money(payoutEst.pocketHoldingUsdCents, s.currency, payoutRate),
                 icon = Icons.Default.LockClock,
                 iconTint = AmberWarningLight,
                 subtitle = holdingSubtitle,
@@ -215,22 +225,37 @@ fun PayoutScreen(
         // Past Payouts History (if any)
         if (payoutEst.pastPayouts.isNotEmpty()) {
             DashboardCard {
-                Text("Virements bancaires effectués", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = TextPrimary)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Virements bancaires effectués", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = TextPrimary)
+                    if (s.currency.equals("EUR", ignoreCase = true)) {
+                        Text("Toucher pour ajuster", fontSize = 11.sp, color = TextMuted)
+                    }
+                }
                 Spacer(Modifier.height(10.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     payoutEst.pastPayouts.sortedByDescending { it.date }.forEach { payout ->
-                        val amountText = if (payout.verifiedEurCents != null && s.currency.equals("EUR", ignoreCase = true)) {
-                            Analytics.localMoney(payout.verifiedEurCents, "EUR")
-                        } else {
-                            Analytics.money(payout.amountUsdCents, s.currency, snapshot.eurPerUsd)
-                        }
-                        val subtitleText = if (payout.verifiedEurCents != null) {
-                            "Reçu le 29 oct. sur votre compte bancaire"
-                        } else {
-                            "Transféré sur compte bancaire"
+                        val amountText = Analytics.pastPayoutAmountText(
+                            payout, s.currency, snapshot.eurPerUsd, snapshot.historicalFx
+                        )
+                        val hasHistoricalRate = snapshot.historicalFx.containsKey(payout.date.toString())
+                        val subtitleText = when {
+                            payout.verifiedEurCents != null && s.currency.equals("EUR", ignoreCase = true) ->
+                                "Montant bancaire confirmé ✓"
+                            hasHistoricalRate && s.currency.equals("EUR", ignoreCase = true) ->
+                                "Estimé (taux BCE du cycle + change)"
+                            else -> "Transféré sur compte bancaire"
                         }
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = s.currency.equals("EUR", ignoreCase = true)) {
+                                    editingPayout = payout
+                                }
+                                .padding(vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
@@ -266,14 +291,25 @@ fun PayoutScreen(
                                     )
                                 }
                             }
-                            Text(
-                                text = amountText,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MintSuccessLight,
-                                softWrap = false,
-                                maxLines = 1
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = amountText,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MintSuccessLight,
+                                    softWrap = false,
+                                    maxLines = 1
+                                )
+                                if (s.currency.equals("EUR", ignoreCase = true)) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = "Ajuster le montant reçu",
+                                        tint = TextMuted,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -302,5 +338,95 @@ fun PayoutScreen(
                 }
             }
         }
+    }
+
+    editingPayout?.let { payout ->
+        val dateIso = payout.date.toString()
+        val initialText = remember(payout) {
+            payout.verifiedEurCents?.let { cents ->
+                BigDecimal.valueOf(cents, 2).toPlainString()
+            }.orEmpty()
+        }
+        var input by remember(payout) { mutableStateOf(initialText) }
+        val estimatedText = Analytics.pastPayoutAmountText(
+            payout.copy(verifiedEurCents = null), "EUR", snapshot.eurPerUsd, snapshot.historicalFx
+        )
+        AlertDialog(
+            onDismissRequest = { editingPayout = null },
+            containerColor = DarkSurface,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = {
+                Text(
+                    "Virement du ${payout.date.format(DateTimeFormatter.ofPattern("dd MMMM yyyy", Locale.FRANCE))}",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Saisissez le montant exact reçu sur votre compte bancaire en euros (estimation automatique : $estimatedText).",
+                        fontSize = 12.sp,
+                        color = TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { raw ->
+                            val clean = raw.replace(',', '.')
+                            if (clean.count { it == '.' } <= 1 && clean.all { it.isDigit() || it == '.' }) {
+                                input = clean
+                            }
+                        },
+                        label = { Text("Montant réel reçu (€)", color = TextMuted) },
+                        placeholder = { Text("ex. 47.74", color = TextMuted) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Lemon,
+                            unfocusedBorderColor = DarkBorder,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary,
+                            cursorColor = Lemon
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (payout.verifiedEurCents != null) {
+                        TextButton(
+                            onClick = {
+                                vm.setVerifiedPayoutEurCents(dateIso, null)
+                                editingPayout = null
+                            },
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Text("Revenir à l'estimation automatique", color = CoralDangerLight, fontSize = 12.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val parsedCents = runCatching {
+                            if (input.isBlank()) null
+                            else BigDecimal(input).multiply(BigDecimal(100)).setScale(0, RoundingMode.HALF_UP).toLong()
+                        }.getOrNull()
+                        if (parsedCents != null && parsedCents >= 0L) {
+                            vm.setVerifiedPayoutEurCents(dateIso, parsedCents)
+                            editingPayout = null
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Lemon, contentColor = DarkBackground),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Enregistrer", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingPayout = null }) {
+                    Text("Annuler", color = TextSecondary)
+                }
+            }
+        )
     }
 }

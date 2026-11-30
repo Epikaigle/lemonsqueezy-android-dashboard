@@ -148,7 +148,9 @@ fun SettingsScreen(snapshot: Snapshot, s: UiState, vm: DashboardViewModel) {
                 Button(
                     onClick = {
                         try {
-                            val imageFile = BilanImageGenerator.generate(context, snapshot, s.currency, s.selectedStore)
+                            val imageFile = BilanImageGenerator.generate(
+                                context, snapshot, s.currency, s.selectedStore, s.verifiedPayoutsEurCents
+                            )
                             val contentUri = FileProvider.getUriForFile(
                                 context,
                                 "${context.packageName}.fileprovider",

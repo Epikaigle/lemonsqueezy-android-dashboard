@@ -124,9 +124,9 @@ class LemonApi {
         val lastComplete = previous?.lastFullSyncAt?.let {
             runCatching { Instant.parse(it) }.getOrNull()
         }
-        // Reconcile old refunds and edits at least every 24 hours. Intermediate manual
-        // refreshes re-fetch the last 30 days with overlap, then merge by stable ID.
+        // Reconcile old refunds and edits at least every 24 hours, or once after a schema enrichment bump.
         val full = forceFull || previous == null || lastComplete == null ||
+            previous.enrichmentVersion < SnapshotCodec.CURRENT_ENRICHMENT_VERSION ||
             lastComplete.isAfter(now) || Duration.between(lastComplete, now).toHours() >= 24
         val cutoff = if (full) null else now.minus(Duration.ofDays(30))
         val fxDeferred = async(Dispatchers.IO) {
@@ -163,12 +163,21 @@ class LemonApi {
                 emptyList()
             }
         }
+        val customersDeferred = async(Dispatchers.IO) {
+            try {
+                all("customers", token)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                emptyList()
+            }
+        }
 
         val stores = storesDeferred.await()
         val rawSubs = rawSubsDeferred.await()
         val orders = ordersDeferred.await()
         val invoices = invoicesDeferred.await()
         val pricesById = pricesDeferred.await()
+        val rawCustomers = customersDeferred.await()
 
         // For the subscription card, reuse prior invoice metadata if the newest paid
         // invoice lies outside the fast refresh window.
@@ -206,8 +215,29 @@ class LemonApi {
             )
         }
 
-        val fetchedSales = LemonMapper.orders(orders) + LemonMapper.renewalInvoices(invoices, rawSubs)
-        val sales = if (full) fetchedSales else fetchedSales + previous!!.sales
+        val fetchedSales = LemonMapper.orders(orders, rawSubs, rawCustomers) +
+            LemonMapper.renewalInvoices(invoices, rawSubs, rawCustomers)
+        val mergedSales = (if (full) fetchedSales else fetchedSales + previous!!.sales)
+            .distinctBy { it.id }
+            .sortedByDescending { it.createdAt }
+
+        val historicalFx = previous?.historicalFx.orEmpty().toMutableMap()
+        val pastDatesToFetch = Analytics.payoutEstimates(mergedSales.filter { !it.testMode })
+            .pastPayouts
+            .map { it.date.toString() }
+            .distinct()
+            .filter { it !in historicalFx }
+        val historicalFxJobs = pastDatesToFetch.map { dateStr ->
+            dateStr to async(Dispatchers.IO) {
+                try {
+                    val response = request("https://api.frankfurter.dev/v1/$dateStr?base=USD&symbols=EUR", null, false)
+                    response.optJSONObject("rates")?.optDouble("EUR")?.takeIf { it.isFinite() && it > 0.0 }
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    null
+                }
+            }
+        }
 
         val ordersById = orders.associateBy { it.getString("id") }
         val rawLicenses = licensesDeferred.await()
@@ -242,16 +272,21 @@ class LemonApi {
         }
 
         val fx = fxDeferred.await()
+        historicalFxJobs.forEach { (dateStr, deferred) ->
+            deferred.await()?.let { rate -> historicalFx[dateStr] = rate }
+        }
 
         Snapshot(
             stores = stores,
-            sales = sales.distinctBy { it.id }.sortedByDescending { it.createdAt },
+            sales = mergedSales,
             subscriptions = subscriptions.sortedByDescending { it.renewsAt },
             fetchedAt = Instant.now().toString(),
             eurPerUsd = fx.first,
             fxDate = fx.second,
             lastFullSyncAt = if (full) now.toString() else previous!!.lastFullSyncAt,
-            licenseKeys = licenseKeys
+            licenseKeys = licenseKeys,
+            historicalFx = historicalFx.toMap(),
+            enrichmentVersion = SnapshotCodec.CURRENT_ENRICHMENT_VERSION
         )
     }
 }

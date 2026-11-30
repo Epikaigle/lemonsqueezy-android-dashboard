@@ -29,7 +29,9 @@ data class Sale(
     val taxRate: Double? = null,
     val taxInclusive: Boolean? = null,
     val userName: String = "",
-    val userEmail: String = ""
+    val userEmail: String = "",
+    val country: String = "",
+    val paymentMethod: String = ""
 ) {
     val paid: Boolean get() = status in setOf("paid", "refunded", "partial_refund")
     val netUsd: Long get() = if (paid) (usdCents - usdRefundCents).coerceAtLeast(0) else 0
@@ -80,16 +82,24 @@ data class Snapshot(
     val eurPerUsd: Double? = null,
     val fxDate: String = "",
     val lastFullSyncAt: String = "",
-    val licenseKeys: List<LicenseKey> = emptyList()
+    val licenseKeys: List<LicenseKey> = emptyList(),
+    val historicalFx: Map<String, Double> = emptyMap(),
+    val enrichmentVersion: Int = 1
 )
 
 object SnapshotCodec {
+    const val CURRENT_ENRICHMENT_VERSION = 2
+
     fun encode(snapshot: Snapshot): String = JSONObject().apply {
         put("version", 1)
         put("fetchedAt", snapshot.fetchedAt)
         put("eurPerUsd", snapshot.eurPerUsd ?: JSONObject.NULL)
         put("fxDate", snapshot.fxDate)
         put("lastFullSyncAt", snapshot.lastFullSyncAt)
+        put("enrichmentVersion", snapshot.enrichmentVersion)
+        put("historicalFx", JSONObject().apply {
+            snapshot.historicalFx.forEach { (date, rate) -> put(date, rate) }
+        })
         put("stores", JSONArray().apply {
             snapshot.stores.forEach { put(JSONObject().put("id", it.id).put("name", it.name).put("currency", it.currency)) }
         })
@@ -114,6 +124,8 @@ object SnapshotCodec {
                     put("taxInclusive", s.taxInclusive ?: JSONObject.NULL)
                     put("userName", s.userName)
                     put("userEmail", s.userEmail)
+                    put("country", s.country)
+                    put("paymentMethod", s.paymentMethod)
                 })
             }
         })
@@ -178,7 +190,9 @@ object SnapshotCodec {
                 taxRate = if (it.has("taxRate") && !it.isNull("taxRate")) it.getDouble("taxRate") else null,
                 taxInclusive = if (it.has("taxInclusive") && !it.isNull("taxInclusive")) it.getBoolean("taxInclusive") else null,
                 userName = it.optString("userName", ""),
-                userEmail = it.optString("userEmail", "")
+                userEmail = it.optString("userEmail", ""),
+                country = it.optString("country", ""),
+                paymentMethod = it.optString("paymentMethod", "")
             )
         }
         val subscriptions = root.getJSONArray("subscriptions").objects().map {
@@ -217,10 +231,19 @@ object SnapshotCodec {
                 userEmail = it.optString("userEmail", "")
             )
         } ?: emptyList()
+        val historicalFx = mutableMapOf<String, Double>()
+        root.optJSONObject("historicalFx")?.let { fxObj ->
+            val keys = fxObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = fxObj.optDouble(k, Double.NaN)
+                if (v.isFinite() && v > 0.0) historicalFx[k] = v
+            }
+        }
         return Snapshot(stores, sales, subscriptions, root.getString("fetchedAt"),
             if (root.isNull("eurPerUsd")) null else root.getDouble("eurPerUsd"),
             root.optString("fxDate"), root.optString("lastFullSyncAt"),
-            licenseKeys)
+            licenseKeys, historicalFx, root.optInt("enrichmentVersion", 1))
     }
 
     private fun JSONObject.optionalLong(key: String): Long? =

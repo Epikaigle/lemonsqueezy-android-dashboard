@@ -89,4 +89,27 @@ class LemonMapperTest {
         assertEquals("", mapped[1].refundedAt)
     }
 
+    @Test fun linksSubscriptionCountryAndPaymentMethodOnOrders() {
+        val cardOrder = row("100", mapOf("customer_id" to 501))
+        val paypalOrder = row("101", mapOf("customer_id" to 502))
+        val subCard = JSONObject().put("id", "900").put("attributes", JSONObject()
+            .put("order_id", 100).put("card_brand", "visa"))
+        val subPaypal = JSONObject().put("id", "901").put("attributes", JSONObject()
+            .put("order_id", 101).put("card_brand", JSONObject.NULL))
+        val custFr = JSONObject().put("id", "501").put("attributes", JSONObject().put("country", "FR"))
+        val custUs = JSONObject().put("id", "502").put("attributes", JSONObject().put("country", "US"))
+
+        val mapped = LemonMapper.orders(
+            listOf(cardOrder, paypalOrder),
+            subscriptions = listOf(subCard, subPaypal),
+            customers = listOf(custFr, custUs)
+        )
+        assertEquals("900", mapped[0].subscriptionId)
+        assertEquals("FR", mapped[0].country)
+        assertEquals("card", mapped[0].paymentMethod)
+        assertEquals("901", mapped[1].subscriptionId)
+        assertEquals("US", mapped[1].country)
+        assertEquals("paypal", mapped[1].paymentMethod)
+    }
+
 }

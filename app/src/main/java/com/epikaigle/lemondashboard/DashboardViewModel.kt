@@ -41,7 +41,8 @@ data class UiState(
     val pushBusy: Boolean = false,
     val pushMessage: String = "",
     val updateStatus: UpdateStatus = UpdateStatus.Idle,
-    val showUpdateDialog: Boolean = false
+    val showUpdateDialog: Boolean = false,
+    val verifiedPayoutsEurCents: Map<String, Long> = emptyMap()
 )
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
@@ -58,7 +59,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         currency = secure.currency(),
         period = secure.period(),
         pushEnabled = secure.readPushConfig() != null,
-        pushOrigin = secure.readPushConfig()?.origin ?: PushNotifications.DEFAULT_ORIGIN
+        pushOrigin = secure.readPushConfig()?.origin ?: PushNotifications.DEFAULT_ORIGIN,
+        verifiedPayoutsEurCents = secure.verifiedPayoutsEurCents()
     ))
         private set
 
@@ -172,14 +174,24 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun Snapshot.withFallbackFx(previous: Snapshot?): Snapshot =
-        if (eurPerUsd != null) this else copy(eurPerUsd = previous?.eurPerUsd, fxDate = previous?.fxDate ?: "")
+    private fun Snapshot.withFallbackFx(previous: Snapshot?): Snapshot {
+        val mergedHistorical = previous?.historicalFx.orEmpty() + historicalFx
+        return if (eurPerUsd != null) {
+            copy(historicalFx = mergedHistorical)
+        } else {
+            copy(eurPerUsd = previous?.eurPerUsd, fxDate = previous?.fxDate ?: "", historicalFx = mergedHistorical)
+        }
+    }
 
     fun store(id: String) { secure.saveStoreId(id); state = state.copy(selectedStore = id) }
     fun currency(value: String) { secure.saveCurrency(value); state = state.copy(currency = value) }
     fun period(value: Period) { secure.savePeriod(value); state = state.copy(period = value) }
     fun tab(value: Int) { state = state.copy(tab = value) }
     fun clearError() { state = state.copy(error = null) }
+    fun setVerifiedPayoutEurCents(dateIso: String, eurCents: Long?) {
+        val updated = secure.saveVerifiedPayoutEurCents(dateIso, eurCents)
+        state = state.copy(verifiedPayoutsEurCents = updated)
+    }
 
     fun enablePush(origin: String = PushNotifications.DEFAULT_ORIGIN, secret: String = PushNotifications.DEFAULT_SECRET) {
         if (state.pushBusy) return

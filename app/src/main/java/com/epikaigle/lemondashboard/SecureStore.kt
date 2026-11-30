@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import android.util.Base64
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -114,6 +115,37 @@ class SecureStore(context: Context) {
     }
     fun currency(): String = prefs.getString("currency", "USD") ?: "USD"
     fun saveCurrency(value: String) { prefs.edit().putString("currency", value).apply() }
+
+    fun verifiedPayoutsEurCents(): Map<String, Long> {
+        val raw = prefs.getString("verified_payouts_eur", null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val result = mutableMapOf<String, Long>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val cents = obj.optLong(key, -1L)
+                if (cents >= 0L) result[key] = cents
+            }
+            result.toMap()
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveVerifiedPayoutEurCents(dateIso: String, eurCents: Long?): Map<String, Long> {
+        val current = verifiedPayoutsEurCents().toMutableMap()
+        if (eurCents == null || eurCents < 0L) {
+            current.remove(dateIso)
+        } else {
+            current[dateIso] = eurCents
+        }
+        val obj = JSONObject().apply {
+            current.forEach { (k, v) -> put(k, v) }
+        }
+        check(prefs.edit().putString("verified_payouts_eur", obj.toString()).commit()) {
+            "Impossible d'enregistrer le montant du virement"
+        }
+        return current.toMap()
+    }
 
     fun savePushConfig(config: PushConfig) {
         val secret = Base64.encodeToString(encrypt(config.secret.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)

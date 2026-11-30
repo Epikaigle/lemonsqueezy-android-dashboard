@@ -206,19 +206,60 @@ object Analytics {
         val nextPayoutUsdCents: Long get() = projectedNextPayoutUsdCents
     }
 
+    const val BANK_PAYOUT_FEE_RATE = 0.01
+    const val BANK_FX_SPREAD_RATE = 0.0086
+
+    fun payoutEurPerUsd(ecbRate: Double?): Double? =
+        ecbRate?.takeIf { it.isFinite() && it > 0.0 }?.times(1.0 - BANK_FX_SPREAD_RATE)
+
+    fun pastPayoutAmountText(
+        payout: PastPayout,
+        currency: String,
+        latestEurPerUsd: Double?,
+        historicalFx: Map<String, Double> = emptyMap()
+    ): String {
+        if (currency.equals("EUR", ignoreCase = true) && payout.verifiedEurCents != null) {
+            return localMoney(payout.verifiedEurCents, "EUR")
+        }
+        val rawRate = historicalFx[payout.date.toString()] ?: latestEurPerUsd
+        val effectiveRate = if (currency.equals("EUR", ignoreCase = true)) payoutEurPerUsd(rawRate) else null
+        return money(payout.amountUsdCents, currency, effectiveRate)
+    }
+
     /**
-     * Net réel perçu dans la poche après TVA, commission Lemon Squeezy
-     * (base 5% + 1.5% carte internationale hors-US + 0.50 $ fixe + 0.5% abonnement)
-     * et frais de virement bancaire Stripe Connect (1% virement international hors-US).
+     * Net Lemon Squeezy par vente AVANT les frais de virement bancaire (1 %).
+     * Barème officiel Lemon Squeezy :
+     * - Base : 5 % + 0,50 $
+     * - International (hors US ou TVA/VAT) : +1,5 %
+     * - PayPal : +1,5 % (cumulable ; sur achats uniques sans mode de paiement API, moyenne 0,75 %)
+     * - Abonnement (initial + renouvellement) : +0,5 %
      */
-    fun realPocketNetUsdCents(sale: Sale): Long {
+    fun netBeforePayoutUsdCents(sale: Sale): Long {
         if (!sale.paid || sale.usdCents <= 0L) return 0L
         val tax = sale.taxUsdCents ?: kotlin.math.round(sale.usdCents * 0.1605).toLong()
-        val isSub = sale.source == "Renouvellement" || sale.source == "Ajustement" || !sale.subscriptionId.isNullOrBlank()
-        val feeRate = if (isSub) 0.070 else 0.065
+        val isSub = sale.source == "Renouvellement" || sale.source == "Ajustement" || sale.subscriptionId.isNotBlank()
+        val isInternational = if (sale.country.isNotBlank()) {
+            !sale.country.equals("US", ignoreCase = true) || sale.taxName.equals("VAT", ignoreCase = true)
+        } else {
+            true
+        }
+        val isPayPal = sale.paymentMethod.equals("paypal", ignoreCase = true)
+        val unknownOneTimePayPalBlend = if (!isSub && sale.paymentMethod.isBlank() && sale.country.isNotBlank()) 0.0075 else 0.0
+        val feeRate = 0.05 +
+            (if (isInternational) 0.015 else 0.0) +
+            (if (isPayPal) 0.015 else unknownOneTimePayPalBlend) +
+            (if (isSub) 0.005 else 0.0)
         val fee = 50L + kotlin.math.round(sale.usdCents * feeRate).toLong()
-        val netBeforePayout = (sale.usdCents - sale.usdRefundCents - tax - fee).coerceAtLeast(0L)
-        return kotlin.math.round(netBeforePayout * 0.99).toLong().coerceAtLeast(0L)
+        return (sale.usdCents - sale.usdRefundCents - tax - fee).coerceAtLeast(0L)
+    }
+
+    /**
+     * Net réel perçu dans la poche après TVA, commissions Lemon Squeezy
+     * et frais de virement bancaire Stripe Connect (1 % hors-US).
+     */
+    fun realPocketNetUsdCents(sale: Sale): Long {
+        val netBeforePayout = netBeforePayoutUsdCents(sale)
+        return kotlin.math.round(netBeforePayout * (1.0 - BANK_PAYOUT_FEE_RATE)).toLong().coerceAtLeast(0L)
     }
 
     fun moneyRange(usdCents: Long, currency: String = "USD", eurPerUsd: Double? = null): String {
@@ -229,7 +270,14 @@ object Analytics {
         return "${money(minUsd, currency, effectiveRate)}\u00A0–\u00A0${money(maxUsd, currency, effectiveRate)}"
     }
 
-    fun payoutEstimates(sales: List<Sale>, today: LocalDate = LocalDate.now()): PayoutEstimates {
+    fun cyclePayoutDate(d: LocalDate): LocalDate =
+        if (d.dayOfMonth <= 14) d.withDayOfMonth(28) else d.plusMonths(1).withDayOfMonth(14)
+
+    fun payoutEstimates(
+        sales: List<Sale>,
+        today: LocalDate = LocalDate.now(),
+        verifiedPayoutsEurCents: Map<String, Long> = emptyMap()
+    ): PayoutEstimates {
         val nextDate = when {
             today.dayOfMonth <= 14 -> today.withDayOfMonth(14)
             today.dayOfMonth <= 28 -> today.withDayOfMonth(28)
@@ -237,6 +285,7 @@ object Analytics {
         }
         val daysUntil = java.time.temporal.ChronoUnit.DAYS.between(today, nextDate).coerceAtLeast(0)
         val cutoff = today.minusDays(13)
+        val hasDetailedTaxes = sales.any { it.paid && it.taxUsdCents != null }
 
         var holding = 0L
         var pocketHolding = 0L
@@ -246,22 +295,15 @@ object Analytics {
             if (!sale.paid) continue
             val date = dateOf(sale.createdAt) ?: continue
             val net = sale.netUsd
+            val prePayoutNet = netBeforePayoutUsdCents(sale)
             val pocketNet = realPocketNetUsdCents(sale)
-            val effectiveNet = if (sale.taxUsdCents != null) pocketNet else net
+            val effectiveNet = if (hasDetailedTaxes) prePayoutNet else net
             if (date.isAfter(cutoff)) {
                 holding += net
                 pocketHolding += pocketNet
                 holdingCount++
             } else {
                 matureSales.add(date to effectiveNet)
-            }
-        }
-
-        fun cyclePayoutDate(d: LocalDate): LocalDate {
-            return if (d.dayOfMonth <= 15) {
-                d.withDayOfMonth(28)
-            } else {
-                d.plusMonths(1).withDayOfMonth(14)
             }
         }
 
@@ -288,8 +330,13 @@ object Analytics {
             accumulated += cycleAmt
             if (pDate.isBefore(today)) {
                 if (accumulated >= 5000L) {
-                    val verifiedEur = if (pDate == LocalDate.of(2026, 10, 28)) 6286L else null
-                    pastPayouts.add(PastPayout(pDate, accumulated, verifiedEur))
+                    val paidUsd = if (hasDetailedTaxes) {
+                        kotlin.math.round(accumulated * (1.0 - BANK_PAYOUT_FEE_RATE)).toLong()
+                    } else {
+                        accumulated
+                    }
+                    val verifiedEur = verifiedPayoutsEurCents[pDate.toString()]
+                    pastPayouts.add(PastPayout(pDate, paidUsd, verifiedEur))
                     accumulated = 0L
                 }
             } else if (pDate == nextDate) {
@@ -297,42 +344,41 @@ object Analytics {
             }
         }
 
-        val alreadyPaid = pastPayouts.sumOf { it.amountUsdCents }
-        val matureByNext = sales.filter {
-            it.paid && dateOf(it.createdAt)?.let { d -> !d.plusDays(13).isAfter(nextDate) } == true
-        }.sumOf { it.netUsd }
-        val projectedNext = (matureByNext - alreadyPaid).coerceAtLeast(0L)
-
-        // Pocket net calculations
-        val maturePocketByNext = sales.filter {
-            it.paid && dateOf(it.createdAt)?.let { d -> !d.plusDays(13).isAfter(nextDate) } == true
-        }.sumOf { realPocketNetUsdCents(it) }
         val lastPaidDate = pastPayouts.lastOrNull()?.date
-        val alreadyPaidPocket = if (lastPaidDate != null) {
-            sales.filter {
-                it.paid && dateOf(it.createdAt)?.let { d -> !d.plusDays(13).isAfter(lastPaidDate) } == true
-            }.sumOf { realPocketNetUsdCents(it) }
-        } else {
-            0L
+        val alreadyPaid = pastPayouts.sumOf { it.amountUsdCents }
+
+        val upcomingCycleSales = sales.filter { sale ->
+            if (!sale.paid) return@filter false
+            val d = dateOf(sale.createdAt) ?: return@filter false
+            val cyc = cyclePayoutDate(d)
+            !cyc.isAfter(nextDate) && (lastPaidDate == null || cyc.isAfter(lastPaidDate))
         }
-        val pocketNext = (maturePocketByNext - alreadyPaidPocket).coerceAtLeast(0L)
+
+        val projectedNext = upcomingCycleSales.sumOf { it.netUsd }.coerceAtLeast(0L)
+        val pocketNextBeforePayout = upcomingCycleSales.sumOf { netBeforePayoutUsdCents(it) }.coerceAtLeast(0L)
+        val pocketNext = kotlin.math.round(pocketNextBeforePayout * (1.0 - BANK_PAYOUT_FEE_RATE)).toLong().coerceAtLeast(0L)
+        val readyAfterFee = if (hasDetailedTaxes) {
+            kotlin.math.round(accumulated * (1.0 - BANK_PAYOUT_FEE_RATE)).toLong()
+        } else {
+            accumulated
+        }
 
         val monthSales = sales.filter { inPeriod(dateOf(it.createdAt), Period.MONTH, today) && it.paid }
         val monthlyNetPocket = monthSales.sumOf { realPocketNetUsdCents(it) }
 
-        val thresholdTarget = if (sales.any { it.taxUsdCents != null }) pocketNext else projectedNext
+        val thresholdTarget = if (hasDetailedTaxes) pocketNextBeforePayout else projectedNext
         val thresholdReached = thresholdTarget >= 5000L
 
         return PayoutEstimates(
-            readyUsdCents = accumulated,
+            readyUsdCents = readyAfterFee,
             holdingUsdCents = holding,
             nextPayoutDate = nextDate,
             daysUntilNextPayout = daysUntil,
             alreadyPaidUsdCents = alreadyPaid,
-            projectedNextPayoutUsdCents = if (projectedNext > 0L) projectedNext else accumulated,
+            projectedNextPayoutUsdCents = if (projectedNext > 0L) projectedNext else readyAfterFee,
             reachesThreshold = thresholdReached,
             pastPayouts = pastPayouts,
-            pocketNextPayoutUsdCents = if (pocketNext > 0L) pocketNext else accumulated,
+            pocketNextPayoutUsdCents = if (pocketNext > 0L) pocketNext else readyAfterFee,
             pocketHoldingUsdCents = pocketHolding,
             monthlyNetPocketUsdCents = monthlyNetPocket,
             verifiedPastPayoutEurCents = pastPayouts.lastOrNull()?.verifiedEurCents,

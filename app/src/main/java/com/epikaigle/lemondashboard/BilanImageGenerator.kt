@@ -42,7 +42,8 @@ object BilanImageGenerator {
         context: Context,
         snapshot: Snapshot,
         currency: String = "EUR",
-        selectedStore: String = ""
+        selectedStore: String = "",
+        verifiedPayoutsEurCents: Map<String, Long> = emptyMap()
     ): File {
         val width = 1080
         val height = 1350
@@ -143,7 +144,8 @@ object BilanImageGenerator {
         val arr = Analytics.arrEstimateUsdCents(cleanSubs)
         val activeSubs = cleanSubs.count { it.status == "active" }
         val activeLicenses = cleanLicenses.count { it.status == "active" && !it.disabled }
-        val payoutEst = Analytics.payoutEstimates(cleanSales)
+        val payoutEst = Analytics.payoutEstimates(cleanSales, verifiedPayoutsEurCents = verifiedPayoutsEurCents)
+        val payoutRate = if (currency.equals("EUR", ignoreCase = true)) Analytics.payoutEurPerUsd(snapshot.eurPerUsd) else null
 
         // Hero 2-column metrics
         val heroCardWidth = ((width - 160 - 24) / 2).toFloat()
@@ -205,15 +207,15 @@ object BilanImageGenerator {
 
         // Secondary Metrics Grid (4 cards in 2 rows)
         val lastPayout = payoutEst.pastPayouts.lastOrNull()
-        val lastPayoutText = when {
-            lastPayout == null -> Analytics.money(0L, currency, snapshot.eurPerUsd)
-            currency.equals("EUR", ignoreCase = true) && lastPayout.verifiedEurCents != null ->
-                Analytics.localMoney(lastPayout.verifiedEurCents, "EUR")
-            else -> Analytics.money(lastPayout.amountUsdCents, currency, snapshot.eurPerUsd)
+        val lastPayoutText = if (lastPayout == null) {
+            Analytics.money(0L, currency, payoutRate)
+        } else {
+            Analytics.pastPayoutAmountText(lastPayout, currency, snapshot.eurPerUsd, snapshot.historicalFx)
         }
         val lastPayoutSub = when {
             lastPayout == null -> "Aucun virement émis"
-            lastPayout.verifiedEurCents != null -> "Reçu le 29 oct. sur compte"
+            lastPayout.verifiedEurCents != null && currency.equals("EUR", ignoreCase = true) ->
+                "Confirmé • ${friendlyDate(lastPayout.date.toString())}"
             else -> "Cycle du ${friendlyDate(lastPayout.date.toString())}"
         }
 
@@ -233,7 +235,7 @@ object BilanImageGenerator {
             ),
             MetricItem(
                 "PROCHAIN VIREMENT ESTIMÉ",
-                Analytics.moneyRange(payoutEst.pocketNextPayoutUsdCents, currency, snapshot.eurPerUsd),
+                Analytics.moneyRange(payoutEst.pocketNextPayoutUsdCents, currency, payoutRate),
                 if (payoutEst.reachesThreshold) "Seuil 50 $ atteint" else "En attente seuil 50 $",
                 mintGreen
             ),
