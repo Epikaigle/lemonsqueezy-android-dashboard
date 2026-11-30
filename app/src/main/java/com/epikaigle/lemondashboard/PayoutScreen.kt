@@ -43,9 +43,14 @@ fun PayoutScreen(
     val payoutEst = remember(sales, today, s.verifiedPayoutsEurCents) {
         Analytics.payoutEstimates(sales, today, s.verifiedPayoutsEurCents)
     }
+    val calibration = remember(payoutEst, snapshot.eurPerUsd, snapshot.historicalFx) {
+        Analytics.payoutCalibration(payoutEst.pastPayouts, snapshot.eurPerUsd, snapshot.historicalFx)
+    }
     val payoutRate = remember(s.currency, snapshot.eurPerUsd) {
         if (s.currency.equals("EUR", ignoreCase = true)) Analytics.payoutEurPerUsd(snapshot.eurPerUsd) else null
     }
+    val calibratedNextPocketUsd = Analytics.applyCalibration(payoutEst.pocketNextPayoutUsdCents, calibration.factor)
+    val calibratedHoldingPocketUsd = Analytics.applyCalibration(payoutEst.pocketHoldingUsdCents, calibration.factor)
     var editingPayout by remember { mutableStateOf<Analytics.PastPayout?>(null) }
 
     Column(
@@ -128,7 +133,7 @@ fun PayoutScreen(
                     Spacer(Modifier.height(8.dp))
 
                     Text(
-                        text = Analytics.moneyRange(payoutEst.pocketNextPayoutUsdCents, s.currency, payoutRate),
+                        text = Analytics.moneyRange(calibratedNextPocketUsd, s.currency, payoutRate),
                         fontSize = 26.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = TextPrimary,
@@ -139,10 +144,17 @@ fun PayoutScreen(
 
                     Spacer(Modifier.height(4.dp))
 
+                    val calibrationSubtitle = if (calibration.sampleCount > 0) {
+                        val sign = if (calibration.deltaPercent >= 0) "+" else ""
+                        val pct = String.format(Locale.FRANCE, "%s%.1f\u00A0%%", sign, calibration.deltaPercent)
+                        "Calibré sur ${pluralFr(calibration.sampleCount, "virement confirmé", "virements confirmés")} ($pct)"
+                    } else {
+                        "Net en poche après TVA, frais MoR, virement (1\u00A0%) et change"
+                    }
                     Text(
-                        text = "Net en poche après TVA, frais MoR, virement (1\u00A0%) et change",
+                        text = calibrationSubtitle,
                         fontSize = 11.sp,
-                        color = TextMuted,
+                        color = if (calibration.sampleCount > 0) MintSuccessLight else TextMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -191,7 +203,9 @@ fun PayoutScreen(
             val paidValue = if (lastPayout == null) {
                 Analytics.money(0L, s.currency, payoutRate)
             } else {
-                Analytics.pastPayoutAmountText(lastPayout, s.currency, snapshot.eurPerUsd, snapshot.historicalFx)
+                Analytics.pastPayoutAmountText(
+                    lastPayout, s.currency, snapshot.eurPerUsd, snapshot.historicalFx, calibration.factor
+                )
             }
             val paidSubtitle = when {
                 lastPayout == null -> "Aucun virement émis"
@@ -214,7 +228,7 @@ fun PayoutScreen(
             }
             StatCard(
                 title = "En réserve (13j)",
-                value = Analytics.money(payoutEst.pocketHoldingUsdCents, s.currency, payoutRate),
+                value = Analytics.money(calibratedHoldingPocketUsd, s.currency, payoutRate),
                 icon = Icons.Default.LockClock,
                 iconTint = AmberWarningLight,
                 subtitle = holdingSubtitle,
@@ -239,7 +253,7 @@ fun PayoutScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     payoutEst.pastPayouts.sortedByDescending { it.date }.forEach { payout ->
                         val amountText = Analytics.pastPayoutAmountText(
-                            payout, s.currency, snapshot.eurPerUsd, snapshot.historicalFx
+                            payout, s.currency, snapshot.eurPerUsd, snapshot.historicalFx, calibration.factor
                         )
                         val hasHistoricalRate = snapshot.historicalFx.containsKey(payout.date.toString())
                         val subtitleText = when {

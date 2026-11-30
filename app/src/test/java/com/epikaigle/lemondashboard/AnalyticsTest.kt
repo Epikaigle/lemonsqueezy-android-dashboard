@@ -232,6 +232,22 @@ class AnalyticsTest {
         assertEquals("47,74\u00A0€", Analytics.pastPayoutAmountText(estWithOverride.pastPayouts.single(), "EUR", 0.95, historical))
     }
 
+    @Test fun payoutCalibrationLearnsFromVerifiedBankAmountsAndClampsOutliers() {
+        val p1 = Analytics.PastPayout(LocalDate.of(2026, 10, 28), 7159L, verifiedEurCents = 6286L)
+        val p2 = Analytics.PastPayout(LocalDate.of(2026, 11, 28), 5298L, verifiedEurCents = 4774L)
+        val hist = mapOf("2026-10-28" to 0.89823, "2026-11-28" to 0.91266)
+
+        val cal = Analytics.payoutCalibration(listOf(p1, p2), 0.91794, hist)
+        assertEquals(2, cal.sampleCount)
+        assertTrue(cal.factor in 0.98..0.995)
+        assertEquals(9902L, Analytics.applyCalibration(10000L, 0.9902))
+
+        // Outlier typo (e.g. entering 10 € instead of 60 €) is safely clamped to 0.92
+        val outlier = Analytics.PastPayout(LocalDate.of(2026, 10, 28), 7159L, verifiedEurCents = 1000L)
+        val clamped = Analytics.payoutCalibration(listOf(outlier), 0.91794, hist)
+        assertEquals(0.92, clamped.factor, 0.0001)
+    }
+
     @Test fun mrrCalculationNormalizesBillingIntervals() {
         val monthly = Subscription("1", "1", "Monthly", "", "active", "", "", false,
             catalogPriceCents = 2900L, billingInterval = "month", billingIntervalCount = 1)

@@ -209,21 +209,76 @@ object Analytics {
     const val BANK_PAYOUT_FEE_RATE = 0.01
     const val BANK_FX_SPREAD_RATE = 0.0086
 
+    data class CalibrationInfo(
+        val factor: Double = 1.0,
+        val sampleCount: Int = 0
+    ) {
+        val deltaPercent: Double get() = (factor - 1.0) * 100.0
+    }
+
     fun payoutEurPerUsd(ecbRate: Double?): Double? =
         ecbRate?.takeIf { it.isFinite() && it > 0.0 }?.times(1.0 - BANK_FX_SPREAD_RATE)
+
+    fun applyCalibration(cents: Long, factor: Double): Long {
+        if (cents <= 0L) return 0L
+        if (!factor.isFinite() || factor <= 0.0 || factor == 1.0) return cents
+        return kotlin.math.round(cents * factor).toLong().coerceAtLeast(0L)
+    }
+
+    /**
+     * Calibre automatiquement les estimations futures à partir des virements bancaires
+     * confirmés par l'utilisateur (rapport total réel reçu / total estimé, borné à ±8 %).
+     */
+    fun payoutCalibration(
+        pastPayouts: List<PastPayout>,
+        latestEurPerUsd: Double?,
+        historicalFx: Map<String, Double> = emptyMap()
+    ): CalibrationInfo {
+        var totalEstimatedEur = 0.0
+        var totalVerifiedEur = 0.0
+        var count = 0
+        for (p in pastPayouts) {
+            val verified = p.verifiedEurCents ?: continue
+            if (verified <= 0L || p.amountUsdCents <= 0L) continue
+            val rawRate = historicalFx[p.date.toString()] ?: latestEurPerUsd ?: continue
+            val effectiveRate = payoutEurPerUsd(rawRate) ?: continue
+            val estEurCents = p.amountUsdCents.toDouble() * effectiveRate
+            if (estEurCents > 0.0) {
+                totalEstimatedEur += estEurCents
+                totalVerifiedEur += verified.toDouble()
+                count++
+            }
+        }
+        if (count == 0 || totalEstimatedEur <= 0.0) return CalibrationInfo()
+        val clamped = (totalVerifiedEur / totalEstimatedEur).coerceIn(0.92, 1.08)
+        return CalibrationInfo(factor = clamped, sampleCount = count)
+    }
+
+    fun calibrationFor(
+        sales: List<Sale>,
+        snapshot: Snapshot,
+        verifiedPayoutsEurCents: Map<String, Long>,
+        today: LocalDate = LocalDate.now()
+    ): CalibrationInfo {
+        if (verifiedPayoutsEurCents.isEmpty()) return CalibrationInfo()
+        val est = payoutEstimates(sales, today, verifiedPayoutsEurCents)
+        return payoutCalibration(est.pastPayouts, snapshot.eurPerUsd, snapshot.historicalFx)
+    }
 
     fun pastPayoutAmountText(
         payout: PastPayout,
         currency: String,
         latestEurPerUsd: Double?,
-        historicalFx: Map<String, Double> = emptyMap()
+        historicalFx: Map<String, Double> = emptyMap(),
+        calibrationFactor: Double = 1.0
     ): String {
         if (currency.equals("EUR", ignoreCase = true) && payout.verifiedEurCents != null) {
             return localMoney(payout.verifiedEurCents, "EUR")
         }
         val rawRate = historicalFx[payout.date.toString()] ?: latestEurPerUsd
         val effectiveRate = if (currency.equals("EUR", ignoreCase = true)) payoutEurPerUsd(rawRate) else null
-        return money(payout.amountUsdCents, currency, effectiveRate)
+        val adjustedUsd = applyCalibration(payout.amountUsdCents, calibrationFactor)
+        return money(adjustedUsd, currency, effectiveRate)
     }
 
     /**

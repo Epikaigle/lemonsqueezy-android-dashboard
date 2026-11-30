@@ -39,6 +39,12 @@ fun SalesScreen(snapshot: Snapshot, sales: List<Sale>, s: UiState, vm: Dashboard
     val inPeriod = remember(sales, s.period) {
         sales.filter { Analytics.inPeriod(Analytics.dateOf(it.createdAt), s.period, today) }
     }
+    val calibration = remember(sales, snapshot, s.verifiedPayoutsEurCents, today) {
+        Analytics.calibrationFor(sales, snapshot, s.verifiedPayoutsEurCents, today)
+    }
+    val pocketRate = remember(s.currency, snapshot.eurPerUsd) {
+        if (s.currency.equals("EUR", ignoreCase = true)) Analytics.payoutEurPerUsd(snapshot.eurPerUsd) else null
+    }
     val rows = remember(inPeriod, query, filter) {
         val q = query.trim()
         inPeriod.filter { sale ->
@@ -79,7 +85,10 @@ fun SalesScreen(snapshot: Snapshot, sales: List<Sale>, s: UiState, vm: Dashboard
             val knownTaxes = paid.mapNotNull { it.taxUsdCents }
             val refundTotal = paid.sumOf { it.usdRefundCents }
             val fees = paid.mapNotNull(Analytics::estimatedPlatformFeeUsdCents)
-            val pocketNetTotal = paid.sumOf { Analytics.realPocketNetUsdCents(it) }
+            val pocketNetTotal = Analytics.applyCalibration(
+                paid.sumOf { Analytics.realPocketNetUsdCents(it) },
+                calibration.factor
+            )
             DashboardCard {
                 Text("Résumé financier (${s.period.title})", fontWeight = FontWeight.Bold, color = TextPrimary)
                 Spacer(Modifier.height(8.dp))
@@ -110,16 +119,20 @@ fun SalesScreen(snapshot: Snapshot, sales: List<Sale>, s: UiState, vm: Dashboard
                 )
                 HorizontalDivider(color = DarkBorder, modifier = Modifier.padding(vertical = 8.dp))
                 DetailRow(
-                    "Net estimé en poche",
-                    "≈\u00A0" + Analytics.money(pocketNetTotal, s.currency, snapshot.eurPerUsd),
+                    if (calibration.sampleCount > 0) "Net estimé en poche (calibré)" else "Net estimé en poche",
+                    "≈\u00A0" + Analytics.money(pocketNetTotal, s.currency, pocketRate),
                     isBold = true,
                     valueColor = MintSuccessLight
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Estimation nette après TVA, commission Lemon Squeezy et virement.",
+                    if (calibration.sampleCount > 0) {
+                        "Calibré automatiquement sur ${pluralFr(calibration.sampleCount, "virement bancaire confirmé", "virements bancaires confirmés")}."
+                    } else {
+                        "Estimation nette après TVA, commission Lemon Squeezy, virement et change."
+                    },
                     fontSize = 11.sp,
-                    color = TextMuted
+                    color = if (calibration.sampleCount > 0) MintSuccessLight else TextMuted
                 )
             }
         }
@@ -248,6 +261,7 @@ fun SalesScreen(snapshot: Snapshot, sales: List<Sale>, s: UiState, vm: Dashboard
                     sale = sale,
                     snapshot = snapshot,
                     currency = s.currency,
+                    calibrationFactor = calibration.factor,
                     onClick = { selectedSaleForDetail = sale }
                 )
             }
@@ -259,6 +273,7 @@ fun SalesScreen(snapshot: Snapshot, sales: List<Sale>, s: UiState, vm: Dashboard
             sale = sale,
             snapshot = snapshot,
             currency = s.currency,
+            calibrationFactor = calibration.factor,
             onDismiss = { selectedSaleForDetail = null }
         )
     }
@@ -269,6 +284,7 @@ fun SaleItemCard(
     sale: Sale,
     snapshot: Snapshot,
     currency: String,
+    calibrationFactor: Double = 1.0,
     onClick: () -> Unit
 ) {
     val originalNet = (sale.originalCents - sale.originalRefundCents).coerceAtLeast(0)
@@ -364,11 +380,16 @@ fun SaleItemCard(
                     maxLines = 1
                 )
                 Spacer(Modifier.height(2.dp))
-                val projectedNet = if (sale.paid && sale.usdRefundCents == 0L) Analytics.realPocketNetUsdCents(sale) else null
+                val projectedNet = if (sale.paid && sale.usdRefundCents == 0L) {
+                    Analytics.applyCalibration(Analytics.realPocketNetUsdCents(sale), calibrationFactor)
+                } else null
+                val pocketRate = if (currency.equals("EUR", ignoreCase = true)) {
+                    Analytics.payoutEurPerUsd(snapshot.eurPerUsd)
+                } else null
                 val subValue = when {
                     !sale.paid -> "Non encaissé"
                     sale.currency.uppercase() != currency.uppercase() -> Analytics.localMoney(originalNet, sale.currency)
-                    projectedNet != null -> "≈\u00A0" + Analytics.money(projectedNet, currency, snapshot.eurPerUsd)
+                    projectedNet != null -> "≈\u00A0" + Analytics.money(projectedNet, currency, pocketRate)
                     else -> ""
                 }
                 Text(

@@ -40,8 +40,15 @@ fun OverviewScreen(
         sales.filter { Analytics.inPeriod(Analytics.dateOf(it.createdAt), s.period, now) }
     }
     val aov = remember(inPeriodSales) { Analytics.averageOrderValueUsdCents(inPeriodSales) }
-    val pocketPeriodNet = remember(inPeriodSales) {
-        inPeriodSales.filter { it.paid }.sumOf { Analytics.realPocketNetUsdCents(it) }
+    val calibration = remember(sales, snapshot, s.verifiedPayoutsEurCents, now) {
+        Analytics.calibrationFor(sales, snapshot, s.verifiedPayoutsEurCents, now)
+    }
+    val pocketRate = remember(s.currency, snapshot.eurPerUsd) {
+        if (s.currency.equals("EUR", ignoreCase = true)) Analytics.payoutEurPerUsd(snapshot.eurPerUsd) else null
+    }
+    val pocketPeriodNet = remember(inPeriodSales, calibration) {
+        val raw = inPeriodSales.filter { it.paid }.sumOf { Analytics.realPocketNetUsdCents(it) }
+        Analytics.applyCalibration(raw, calibration.factor)
     }
     val mrr = remember(subs) { Analytics.mrrEstimateUsdCents(subs) }
     val activeSubsCount = remember(subs) { subs.count { it.status in setOf("active", "on_trial") } }
@@ -118,10 +125,11 @@ fun OverviewScreen(
 
                         Spacer(Modifier.height(6.dp))
 
+                        val pocketLabel = if (calibration.sampleCount > 0) "Net estimé en poche (calibré)" else "Net estimé en poche"
                         Text(
-                            text = "Net estimé en poche : ≈\u00A0${Analytics.money(pocketPeriodNet, s.currency, snapshot.eurPerUsd)}",
+                            text = "$pocketLabel : ≈\u00A0${Analytics.money(pocketPeriodNet, s.currency, pocketRate)}",
                             fontSize = 12.sp,
-                            color = TextSecondary,
+                            color = if (calibration.sampleCount > 0) MintSuccessLight else TextSecondary,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis
@@ -247,6 +255,7 @@ fun OverviewScreen(
                             sale = sale,
                             snapshot = snapshot,
                             currency = s.currency,
+                            calibrationFactor = calibration.factor,
                             onClick = { selectedSaleForDetail = sale }
                         )
                         Spacer(Modifier.height(6.dp))
@@ -261,6 +270,7 @@ fun OverviewScreen(
             sale = sale,
             snapshot = snapshot,
             currency = s.currency,
+            calibrationFactor = calibration.factor,
             onDismiss = { selectedSaleForDetail = null }
         )
     }

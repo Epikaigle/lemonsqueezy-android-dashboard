@@ -526,6 +526,7 @@ fun TransactionDetailSheet(
     sale: Sale,
     snapshot: Snapshot,
     currency: String,
+    calibrationFactor: Double = 1.0,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -655,18 +656,27 @@ fun TransactionDetailSheet(
                         "- " + Analytics.money(fee, currency, snapshot.eurPerUsd),
                         valueColor = TextSecondary)
                 }
-                Analytics.estimatedAfterTaxesAndFeesUsdCents(sale)?.let { projected ->
+                if (sale.paid && sale.usdRefundCents == 0L) {
+                    val pocketNet = Analytics.applyCalibration(Analytics.realPocketNetUsdCents(sale), calibrationFactor)
+                    val pocketRate = if (currency.equals("EUR", ignoreCase = true)) {
+                        Analytics.payoutEurPerUsd(snapshot.eurPerUsd)
+                    } else null
                     HorizontalDivider(color = DarkBorder, modifier = Modifier.padding(vertical = 8.dp))
-                    DetailRow("Net estimé après TVA & frais",
-                        "≈ " + Analytics.money(projected, currency, snapshot.eurPerUsd),
-                        isBold = true, valueColor = MintSuccessLight)
+                    DetailRow(
+                        if (calibrationFactor != 1.0) "Net estimé en poche (calibré)" else "Net estimé en poche",
+                        "≈\u00A0" + Analytics.money(pocketNet, currency, pocketRate),
+                        isBold = true,
+                        valueColor = MintSuccessLight
+                    )
                 }
                 if (sale.paid) {
                     Spacer(Modifier.height(4.dp))
                     Text(
                         if (sale.usdRefundCents > 0L)
                             "Revenu net non estimé : ajustements de remboursement indisponibles."
-                        else "Estimation hors suppléments internationaux (+1,5\u00A0%), PayPal ou virement (1\u00A0%).",
+                        else if (calibrationFactor != 1.0)
+                            "Net en poche après TVA, frais MoR, virement (1\u00A0%), change et calibrage bancaire."
+                        else "Net en poche estimé après TVA, frais MoR, virement (1\u00A0%) et change.",
                         fontSize = 11.sp, color = TextMuted
                     )
                 }

@@ -145,7 +145,9 @@ object BilanImageGenerator {
         val activeSubs = cleanSubs.count { it.status == "active" }
         val activeLicenses = cleanLicenses.count { it.status == "active" && !it.disabled }
         val payoutEst = Analytics.payoutEstimates(cleanSales, verifiedPayoutsEurCents = verifiedPayoutsEurCents)
+        val calibration = Analytics.payoutCalibration(payoutEst.pastPayouts, snapshot.eurPerUsd, snapshot.historicalFx)
         val payoutRate = if (currency.equals("EUR", ignoreCase = true)) Analytics.payoutEurPerUsd(snapshot.eurPerUsd) else null
+        val calibratedNextPocketUsd = Analytics.applyCalibration(payoutEst.pocketNextPayoutUsdCents, calibration.factor)
 
         // Hero 2-column metrics
         val heroCardWidth = ((width - 160 - 24) / 2).toFloat()
@@ -210,7 +212,9 @@ object BilanImageGenerator {
         val lastPayoutText = if (lastPayout == null) {
             Analytics.money(0L, currency, payoutRate)
         } else {
-            Analytics.pastPayoutAmountText(lastPayout, currency, snapshot.eurPerUsd, snapshot.historicalFx)
+            Analytics.pastPayoutAmountText(
+                lastPayout, currency, snapshot.eurPerUsd, snapshot.historicalFx, calibration.factor
+            )
         }
         val lastPayoutSub = when {
             lastPayout == null -> "Aucun virement émis"
@@ -235,7 +239,7 @@ object BilanImageGenerator {
             ),
             MetricItem(
                 "PROCHAIN VIREMENT ESTIMÉ",
-                Analytics.moneyRange(payoutEst.pocketNextPayoutUsdCents, currency, payoutRate),
+                Analytics.moneyRange(calibratedNextPocketUsd, currency, payoutRate),
                 if (payoutEst.reachesThreshold) "Seuil 50 $ atteint" else "En attente seuil 50 $",
                 mintGreen
             ),
